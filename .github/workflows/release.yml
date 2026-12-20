@@ -1,0 +1,58 @@
+name: Publish signed Windows files
+on:
+  push:
+    branches: ['publish/*']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: matochess-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'Dolbe1028/MatoChess-Releases' && startsWith(github.ref, 'refs/heads/publish/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify version, publisher and file list
+        working-directory: payload
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import json, os, pathlib, base64, hashlib, gzip, re, subprocess
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+          doc=json.load(open('mato.json'))
+          r=doc['Release']
+          Ed25519PublicKey.from_public_bytes(base64.b64decode('/wm3KMv+2h2Es3RRyBgz+S6hMly7lsproJKR/TPpPsw=')).verify(base64.b64decode(doc['Signature']),json.dumps(r,separators=(',',':')).encode())
+          version=r['Version']
+          assert re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',version) and os.environ['GITHUB_REF_NAME']=='publish/'+version
+          assert r['Product']=='MatoChess-win64-stable-v1'
+          assert [f['Name'] for f in r['Files']]==['MatoChess.exe','MatoChess.pck','MatoVault.exe']
+          allowed={'MatoChess-Setup.exe','mato.json','SHA256SUMS.txt'}
+          for f in r['Files']:
+              assert re.fullmatch('[a-f0-9]{64}',f['SHA256']) and 0<f['Size']<=1073741824
+              file=f['SHA256']+'.gz'
+              allowed.add(file)
+              with gzip.open(file) as g:
+                  data=g.read(f['Size']+1)
+              assert len(data)==f['Size'] and hashlib.sha256(data).hexdigest()==f['SHA256']
+          assert {p.name for p in pathlib.Path('.').iterdir()}==allowed
+          assert all(pathlib.Path(f).is_file() and not pathlib.Path(f).is_symlink() for f in allowed)
+          PY
+          sha256sum -c SHA256SUMS.txt
+      - name: Publish complete release only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${GITHUB_REF_NAME#publish/}"
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          previous=$(gh release list --limit 100 --json tagName,isDraft,isPrerelease --jq '.[]|select(.isDraft==false and .isPrerelease==false)|.tagName')
+          if [[ -n "$previous" ]];then
+            top=$(echo "$previous"|sort -V|tail -1)
+            [[ "$top" != "v$v" && "$(printf '%s\n' "$top" "v$v"|sort -V|tail -1)" == "v$v" ]]
+          fi
+          gh release create "v$v" --draft --target main --title "MatoChess v$v" --notes "Windows x64 · 기존 사용자는 바탕화면에서 마토체스를 실행하면 업데이트됩니다." payload/MatoChess-Setup.exe payload/mato.json payload/*.gz payload/SHA256SUMS.txt
+          gh release edit "v$v" --draft=false --latest
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/publish/$v" || echo 'Temporary branch retained'
